@@ -61,6 +61,14 @@ esphome run esphome/bose-remote.yaml
 | [Home Assistant](doc/home-assistant.md) | Unified receiver, entity mapping and safe power actions |
 | [Verification](doc/verification.md) | Tests for serial communication, controls and standby |
 
+## Support the project
+
+If this project is useful to you, consider supporting its ongoing development and maintenance.
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/tonycastek)
+
+Thank you for your support!
+
 ## Project and dependencies
 
 The local component lives in [esphome/custom_components/bose_av35](esphome/custom_components/bose_av35/). The example loads the Xiaomi components from [syssi/esphome-yeelight-ceiling-light](https://github.com/syssi/esphome-yeelight-ceiling-light/tree/f8b538004c1d9e6815b433e09caaa5074f88df47) at a pinned revision. The first BLE build requires access to that repository.
