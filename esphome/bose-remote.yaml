@@ -9,22 +9,33 @@ esp32:
   framework:
     type: arduino
 
+external_components:
+  - source:
+      type: local
+      path: custom_components
+    components: [bose_av35]
+
+  - source: github://syssi/esphome-yeelight-ceiling-light@f8b538004c1d9e6815b433e09caaa5074f88df47
+    components: [xiaomi_ble, xiaomi_ylyk01yl]
+
 logger:
-  level: DEBUG
-  baud_rate: 0   # logger nepoužije UART
+  level: INFO
+  baud_rate: 0  # Keep the hardware logger off the serial port.
 
 api:
+  encryption:
+    key: !secret bose_remote_api_key
 
 ota:
   - platform: esphome
-    password: !secret wifi_password
+    password: !secret bose_remote_ota_password
 
 wifi:
-  ssid: !secret wifi_name
+  ssid: !secret wifi_ssid
   password: !secret wifi_password
   ap:
-    ssid: "${devicename}_fallback_hotspot"
-    password: !secret wifi_password
+    ssid: "Bose Remote Setup"
+    password: !secret bose_remote_ap_password
 
 captive_portal:
 
@@ -37,254 +48,139 @@ uart:
   stop_bits: 1
   rx_buffer_size: 256
 
-# --- Stav jen pro TX řízení (bez power/mute/volume) ---
-globals:
-  - id: bose_ready
-    type: bool
-    restore_value: no
-    initial_value: "true"
-  - id: have_pending
-    type: bool
-    restore_value: no
-    initial_value: "false"
-  - id: pending_hex
-    type: std::string
-    restore_value: no
-    initial_value: ""
-  - id: last_rx_ms
-    type: uint32_t
-    restore_value: no
-    initial_value: "0"
+bose_av35:
+  id: bose
+  uart_id: bose_uart
+  hold_ms: 20
+  gap_ms: 100
+  timeout_ms: 1500
+  poll_ms: 5000
+  mode:
+    name: "Bose Operating Mode"
+    entity_category: diagnostic
+  source_name:
+    name: "Bose Current Source"
+  ready:
+    name: "Bose Ready"
+    entity_category: diagnostic
+  errors:
+    name: "Bose Communication Errors"
+    entity_category: diagnostic
+  uptime:
+    name: "Bose Uptime"
+    entity_category: diagnostic
 
-# --- Skripty ---
-script:
-  - id: bose_intercommand_delay
-    then:
-      - delay: 120ms
+media_player:
+  - platform: bose_av35
+    name: "Bose AV35"
+    id: av35_player
 
-  - id: bose_send_hex
-    parameters: { opcode_hi: int, opcode_lo: int, payload_hex: string }
-    then:
-      - lambda: |-
-          auto n = [](char c)->int{ if(c>='0'&&c<='9')return c-'0'; if(c>='A'&&c<='F')return c-'A'+10; if(c>='a'&&c<='f')return c-'a'+10; return -1; };
-          auto hex_to_vec = [&](const std::string &s){
-            std::vector<uint8_t> v; v.reserve(s.size()/2);
-            int hi=-1; for(char c: s){ if(c==' '||c=='\t'||c=='\r'||c=='\n'||c==','||c=='-') continue; int m=n(c); if(m<0) continue; if(hi<0) hi=m; else { v.push_back((uint8_t)((hi<<4)|m)); hi=-1; } }
-            return v;
-          };
-          std::vector<uint8_t> pl = hex_to_vec(payload_hex);
-          std::vector<uint8_t> pkt; pkt.reserve(5+pl.size());
-          uint8_t len = (uint8_t)(4 + pl.size() + 1);
-          pkt.push_back(len);
-          pkt.push_back(0x00);
-          pkt.push_back((uint8_t) opcode_hi);
-          pkt.push_back((uint8_t) opcode_lo);
-          for(auto b: pl) pkt.push_back(b);
-          uint8_t cs=0; for(auto b: pkt) cs^=b; pkt.push_back(cs);
+select:
+  - platform: bose_av35
+    name: "Bose Input"
+    id: av35_input
 
-          auto send_now = [&](){
-            id(bose_ready) = false;
-            id(bose_uart).write_array(pkt.data(), pkt.size());
-            id(bose_intercommand_delay).execute();
-          };
-
-          if (id(bose_ready) && !id(have_pending)) {
-            send_now();
-          } else if (!id(have_pending)) {
-            static const char *hm="0123456789ABCDEF";
-            std::string hex; hex.reserve(pkt.size()*2);
-            for(auto v: pkt){ hex.push_back(hm[v>>4]); hex.push_back(hm[v&0x0F]); }
-            id(pending_hex)=hex; id(have_pending)=true;
-            ESP_LOGD("bose","TX queued (len=%d)", (int)pkt.size());
-          } else {
-            ESP_LOGW("bose","TX busy -> drop");
-          }
-
-# --- RX + watchdog (jen pro ACK a odblokování TX) ---
-interval:
-  - interval: 10ms
-    then:
-      - lambda: |-
-          auto hex_to_vec = [](const std::string &hex) {
-            std::vector<uint8_t> out; out.reserve(hex.size()/2);
-            for (size_t i=0;i+1<hex.size();i+=2) out.push_back((uint8_t) strtoul(hex.substr(i,2).c_str(), nullptr, 16));
-            return out;
-          };
-          static std::vector<uint8_t> buf;
-          while (id(bose_uart).available()) {
-            uint8_t b; if (!id(bose_uart).read_byte(&b)) break;
-            if (buf.empty()) { if (b==0x00) continue; buf.push_back(b); continue; }
-            buf.push_back(b);
-            if (buf.size() >= buf[0]) {
-              id(last_rx_ms) = millis();
-              const auto len = buf.size();
-
-              // Ready ACK: 04 xx 01 00
-              if (len==4 && buf[2]==0x01 && buf[3]==0x00) {
-                id(bose_ready) = true;
-                if (id(have_pending)) {
-                  auto pkt = hex_to_vec(id(pending_hex));
-                  if (!pkt.empty()) {
-                    id(bose_ready) = false; id(have_pending) = false;
-                    id(bose_uart).write_array(pkt.data(), pkt.size());
-                    id(bose_intercommand_delay).execute();
-                  }
-                }
-              }
-              // Error (flag 0x40)
-              else if (len>=4 && (buf[1] & 0x40)) {
-                ESP_LOGW("bose", "Error pkt, op=0x%02X%02X", buf[2], buf[3]);
-                id(bose_ready) = true;
-              }
-
-              buf.clear();
-            }
-          }
-
-  - interval: 250ms
-    then:
-      - lambda: |-
-          if (!id(bose_ready)) {
-            uint32_t now = millis();
-            if (now - id(last_rx_ms) > 180) {
-              id(bose_ready) = true;
-              if (id(have_pending)) id(have_pending) = false;
-              ESP_LOGW("bose","TX watchdog: force-ready");
-            }
-          }
-
-# --- Entita: jen tlačítka (žádné switche/number) ---
 button:
+  - platform: template
+    name: "Bose Sync"
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(bose).resync();
+
   - platform: restart
     name: "Bose Remote Restart"
 
-  - platform: template
+  - platform: bose_av35
     id: btn_power
     name: "POWER"
     icon: "mdi:power"
-    on_press: 
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "4C 01 14 00 00" }  
+    key: POWER
 
-  # POWER (samostatně ON / OFF)
-  - platform: template
+  - platform: bose_av35
     id: btn_power_on
     name: "POWER ON"
     icon: "mdi:power"
-    internal: True
-    on_press:
-      then:
-        # ON_ASSERT
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "8C 01 14 00 00" }
+    key: POWER_ON
 
-  - platform: template
+  - platform: bose_av35
     id: btn_power_off
     name: "POWER OFF"
     icon: "mdi:power"
-    internal: True
-    on_press:
-      then:
-        # OFF_ASSERT
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "CC 01 14 00 00" }
+    key: POWER_OFF
 
-  - platform: template
+  - platform: bose_av35
     id: btn_mute
     name: "MUTE"
     icon: "mdi:volume-off"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "01 01 14 00 00" }
+    key: MUTE
 
-  - platform: template
+  - platform: bose_av35
     id: btn_vol_up
     name: "VOL +"
     icon: "mdi:volume-plus"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "03 01 14 00 00" }
+    key: VOLUME_UP
 
-  - platform: template
+  - platform: bose_av35
     id: btn_vol_down
     name: "VOL -"
     icon: "mdi:volume-minus"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "02 01 14 00 00" }
+    key: VOLUME_DOWN
 
-  # Navigace / menu
-  - platform: template
+  - platform: bose_av35
     id: nav_up
     name: "NAV Up"
     icon: "mdi:chevron-up"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "C0 01 14 00 00" }
+    key: UP
 
-  - platform: template
+  - platform: bose_av35
     id: nav_down
     name: "NAV Down"
     icon: "mdi:chevron-down"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "20 01 14 00 00" }
+    key: DOWN
 
-  - platform: template
+  - platform: bose_av35
     id: nav_left
     name: "NAV Left"
     icon: "mdi:chevron-left"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "A0 01 14 00 00" }
+    key: LEFT
 
-  - platform: template
+  - platform: bose_av35
     id: nav_right
     name: "NAV Right"
     icon: "mdi:chevron-right"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "60 01 14 00 00" }
+    key: RIGHT
 
-  - platform: template
+  - platform: bose_av35
     id: nav_enter
     name: "MENU Enter"
     icon: "mdi:menu"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "E0 01 14 00 00" }
+    key: ENTER
 
-  - platform: template
+  - platform: bose_av35
     id: nav_exit
     name: "MENU Exit"
     icon: "mdi:location-exit"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "30 01 14 00 00" }
+    key: EXIT
 
-  - platform: template
+  - platform: bose_av35
     id: btn_setup
     name: "SETUP"
     icon: "mdi:cogs"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "70 01 14 00 00" }
+    key: SETUP
 
-  - platform: template
+  - platform: bose_av35
     id: btn_more
     name: "MORE"
     icon: "mdi:dots-horizontal"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "80 01 14 00 00" }
+    key: MORE
 
-  - platform: template
+  - platform: bose_av35
     id: btn_source
     name: "SOURCE"
     icon: "mdi:hdmi-port"
-    on_press:
-      then:
-        - script.execute: { id: bose_send_hex, opcode_hi: 0x01, opcode_lo: 0x04, payload_hex: "D3 01 14 00 00" }
+    key: SOURCE
 
-# --- BLE tlačítko YLYK01YL (mapováno na buttony) ---
+# Optional Xiaomi YLYK01YL remote
 esp32_ble_tracker:
   scan_parameters:
     interval: 150ms
@@ -293,7 +189,7 @@ esp32_ble_tracker:
     active: false
 
 xiaomi_ylyk01yl:
-  mac_address: "F8:24:41:F1:50:C8"
+  mac_address: !secret bose_remote_ble_mac
   on_press:
     - keycode: 0
       then:

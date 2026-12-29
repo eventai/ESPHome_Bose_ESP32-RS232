@@ -1,0 +1,30 @@
+# Local credentials and private settings
+secrets.yaml
+secrets.yml
+.env
+.env.*
+*.local.yaml
+*.bak
+*.orig
+*.swp
+*~
+
+# Old, untracked copy from the original directory layout
+/esphome/components/bose_av35/
+
+# ESPHome, PlatformIO and Python output
+.esphome/
+.pio/
+.venv/
+__pycache__/
+*.py[cod]
+*.bin
+*.elf
+*.map
+*.log
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
